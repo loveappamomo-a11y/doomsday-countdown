@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: doomsday-countdown
+    runtime: static
+    staticPublishPath: .
+    buildCommand: ""
