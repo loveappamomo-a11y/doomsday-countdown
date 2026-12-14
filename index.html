@@ -248,6 +248,9 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const canvas = document.getElementById('scene');
@@ -263,6 +266,12 @@ renderer.toneMappingExposure = 0.9;
 
 const scene = new THREE.Scene();
 scene.fog = new THREE.FogExp2(0x05070d, 0.028);
+// image-based lighting so the armor has real metallic reflections
+{
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  scene.environmentIntensity = 0.35;
+}
 const camera = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 0.1, 200);
 const camBase = new THREE.Vector3(0, 1.6, 9.5);
 camera.position.copy(camBase);
@@ -304,7 +313,7 @@ const vortex = new THREE.Mesh(
         vec3 col = mix(violet * 0.35, green, smoothstep(0.35, 0.85, n * arms * 1.6));
         float mask = smoothstep(1.05, 0.05, r);
         col *= (n * arms * 1.5) * mask * (0.55 + 0.3 * uIntensity) * smoothstep(0.12, 0.32, r);
-        col += green * core * core * 0.3 + vec3(0.6,1.0,0.8) * ring * 0.4;
+        col += green * core * core * 0.18 + vec3(0.6,1.0,0.8) * ring * 0.28;
         col += vec3(0.7, 1.0, 0.85) * uFlash * mask * 0.9;
         // faint stars
         float st = step(0.9982, hash(floor(vUv * 1400.0))) * (1.0 - mask) * 0.9;
@@ -497,7 +506,7 @@ function makeHero(o) {
 const roster = [
   { color: 0x5cc8ff, emblem: 'ring',     pose: 'charge', hover: true, visor: 'eyes', bulk: 1.05, crest: 'fin' },
   { color: 0xff4d6d, emblem: 'triangle', pose: 'ready',  cape: 0x3a0c14, visor: 'bar', crest: 'hood' },
-  { color: 0xffc94d, emblem: 'chevron',  pose: 'raise',  staff: true, visor: 'bar', crest: 'horns', bulk: 1.1 },
+  { color: 0xffc94d, emblem: 'chevron',  pose: 'raise',  energyHands: true, visor: 'bar', crest: 'horns', bulk: 1.1 },
   { color: 0x3dff9a, emblem: 'hex',      pose: 'wide',   cape: 0x0b1f17, visor: 'eyes', bulk: 1.35, scale: 1.18, energyHands: true },
   { color: 0xb18cff, emblem: 'diamond',  pose: 'ready',  visor: 'eyes', crest: 'spikes', energyHands: true },
   { color: 0xff8a3d, emblem: 'ring',     pose: 'stand',  cape: 0x2a1405, visor: 'bar', bulk: 1.15, crest: 'fin' },
@@ -517,10 +526,157 @@ roster.forEach((o, i) => {
   scene.add(hero); heroes.push(hero);
 });
 
+// ---------- Upgrade: rigged, animated armored bodies (falls back to the primitives above) ----------
+function boneWrap(root, name) {
+  let bone = null;
+  root.traverse(o => { if (o.isBone && o.name.endsWith(name) && !bone) bone = o; });
+  if (!bone) return null;
+  const w = new THREE.Group();
+  const ws = bone.getWorldScale(new THREE.Vector3()).x;
+  w.scale.setScalar(1 / ws);
+  bone.add(w);
+  return w;
+}
+
+function makeRiggedHero(gltf, o, slot) {
+  const model = SkeletonUtils.clone(gltf.scene);
+  const accent = glow(o.color);
+  const plate = new THREE.MeshPhysicalMaterial({
+    color: o.armor || 0x1a1e27, metalness: 0.9, roughness: 0.28,
+    clearcoat: 1, clearcoatRoughness: 0.15
+  });
+  const under = new THREE.MeshStandardMaterial({ color: 0x0b0d12, metalness: 0.4, roughness: 0.6 });
+  model.traverse(m => {
+    if (!m.isMesh) return;
+    m.frustumCulled = false;
+    m.material = /joint/i.test(m.material.name) ? accent : plate;
+    if (/joint/i.test(m.name)) m.material = accent;
+  });
+  const bulk = o.bulk || 1, s = (o.scale || 1);
+  model.scale.set(s * (0.94 + (bulk - 1) * 0.5), s, s * (0.94 + (bulk - 1) * 0.5));
+
+  const h = slot;
+  // swap out the primitive body
+  h.remove(h.userData.rig);
+  h.add(model);
+  model.updateMatrixWorld(true);
+
+  // armor details pinned to the skeleton (all sizes in meters)
+  const chest = boneWrap(model, 'Spine2');
+  const head = boneWrap(model, 'Head');
+  const hips = boneWrap(model, 'Hips');
+  const rHand = boneWrap(model, 'RightHand');
+  const lHand = boneWrap(model, 'LeftHand');
+  const lArm = boneWrap(model, 'LeftForeArm');
+  const rArm = boneWrap(model, 'RightForeArm');
+
+  let emblem = null, cape = null;
+  if (chest) {
+    const breast = new THREE.Mesh(new THREE.SphereGeometry(0.2, 24, 16, 0, Math.PI * 2, 0, Math.PI * 0.5), plate);
+    breast.rotation.x = Math.PI / 2; breast.scale.set(1.05 * bulk, 0.55, 0.85); breast.position.set(0, 0.06, 0.06);
+    chest.add(breast);
+    emblem = new THREE.Mesh(emblemShape(o.emblem), accent);
+    emblem.position.set(0, 0.08, 0.175); emblem.scale.setScalar(1.25); chest.add(emblem);
+    for (const side of [-1, 1]) {
+      const pad = new THREE.Mesh(new THREE.SphereGeometry(0.11, 20, 12, 0, Math.PI * 2, 0, Math.PI * 0.55), plate);
+      pad.position.set(side * 0.2 * bulk, 0.2, 0); pad.rotation.z = side * -0.5; pad.scale.set(1.1 * bulk, 0.8, 1.05);
+      chest.add(pad);
+      const trim = new THREE.Mesh(new THREE.TorusGeometry(0.105, 0.007, 6, 28, Math.PI), accent);
+      trim.position.copy(pad.position); trim.rotation.set(Math.PI / 2, 0, side * -0.5); trim.scale.set(1.1 * bulk, 1.05, 1);
+      chest.add(trim);
+    }
+    if (o.cape) {
+      const cg = new THREE.PlaneGeometry(0.46 * bulk, 1.3, 10, 20);
+      cg.translate(0, -0.675, 0);
+      cape = new THREE.Mesh(cg, new THREE.MeshStandardMaterial({ color: o.cape, metalness: 0.15, roughness: 0.75, side: THREE.DoubleSide }));
+      cape.position.set(0, 1.52 * s, -0.16 * bulk); cape.rotation.x = 0.06; h.add(cape);
+      cape.userData.base = cg.attributes.position.array.slice();
+    }
+  }
+  if (hips) {
+    const belt = new THREE.Mesh(new THREE.TorusGeometry(0.15 * bulk, 0.016, 8, 36), accent);
+    belt.rotation.x = Math.PI / 2; belt.scale.set(1, 0.72, 1); belt.position.y = 0.06; hips.add(belt);
+    const buckle = new THREE.Mesh(new THREE.OctahedronGeometry(0.03), accent);
+    buckle.position.set(0, 0.06, 0.11); hips.add(buckle);
+  }
+  if (head) {
+    const helm = new THREE.Mesh(new THREE.SphereGeometry(0.125, 28, 20, 0, Math.PI * 2, 0, Math.PI * 0.62), plate);
+    helm.position.set(0, 0.1, 0.0); helm.scale.set(0.95, 1.05, 1.08); head.add(helm);
+    if (o.visor === 'eyes') {
+      for (const side of [-1, 1]) {
+        const e = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.016, 0.02), accent);
+        e.position.set(side * 0.042, 0.085, 0.118); e.rotation.z = side * -0.22; head.add(e);
+      }
+    } else {
+      const v = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.022, 0.04), accent);
+      v.position.set(0, 0.085, 0.112); head.add(v);
+    }
+    if (o.crest === 'fin') { const fin = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.07, 0.22), plate); fin.position.set(0, 0.23, -0.01); head.add(fin); }
+    if (o.crest === 'horns') for (const side of [-1, 1]) {
+      const horn = new THREE.Mesh(new THREE.ConeGeometry(0.025, 0.2, 10), accent);
+      horn.position.set(side * 0.085, 0.24, 0); horn.rotation.z = side * -0.5; head.add(horn);
+    }
+    if (o.crest === 'spikes') for (let i = -2; i <= 2; i++) {
+      const sp = new THREE.Mesh(new THREE.ConeGeometry(0.014, 0.1, 6), plate);
+      sp.position.set(i * 0.035, 0.235, -0.03); sp.rotation.z = -i * 0.25; head.add(sp);
+    }
+    if (o.crest === 'hood') {
+      const hood = new THREE.Mesh(new THREE.SphereGeometry(0.16, 24, 16, 0, Math.PI * 2, 0, Math.PI * 0.66), under);
+      hood.position.set(0, 0.08, -0.025); hood.scale.set(1, 1.1, 1.12); head.add(hood);
+    }
+  }
+  for (const arm of []) if (arm) {
+    const g = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.042, 0.16, 16), plate);
+    g.position.y = 0.14; arm.add(g);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.05, 0.006, 6, 24), accent);
+    ring.rotation.x = Math.PI / 2; ring.position.y = 0.2; arm.add(ring);
+  }
+  if (o.energyHands) for (const hand of [lHand, rHand]) if (hand) {
+    const orb = new THREE.Mesh(new THREE.SphereGeometry(0.05, 16, 12), accent);
+    orb.position.y = 0.08; hand.add(orb);
+  }
+  if (o.staff && rHand) {
+    const staff = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 1.9, 10), plate);
+    staff.position.set(0, 0.06, 0.02); rHand.add(staff);
+    const tip = new THREE.Mesh(new THREE.OctahedronGeometry(0.06), accent); tip.position.y = 0.95; staff.add(tip);
+  }
+  if (o.hover) {
+    let feet = 0;
+    for (const n of ['LeftFoot', 'RightFoot']) {
+      const f = boneWrap(model, n); if (!f) continue;
+      const flame = new THREE.Mesh(new THREE.ConeGeometry(0.045, 0.28, 12), glow(0x8fd8ff));
+      flame.position.y = -0.12; flame.rotation.x = Math.PI; f.add(flame); feet++;
+    }
+  }
+
+  // animation: idle with a random phase and pace
+  const mixer = new THREE.AnimationMixer(model);
+  const idle = gltf.animations.find(a => /idle/i.test(a.name)) || gltf.animations[0];
+  if (idle) {
+    const act = mixer.clipAction(idle); act.play();
+    act.time = Math.random() * idle.duration;
+    act.timeScale = 0.8 + Math.random() * 0.35;
+  }
+  let headBone = null, neckBone = null;
+  model.traverse(b => { if (b.isBone && b.name.endsWith('Head')) headBone = b; if (b.isBone && b.name.endsWith('Neck')) neckBone = b; });
+
+  Object.assign(h.userData, {
+    kind: 'rigged', rig: model, mixer, headBone, neckBone, accent, emblem, cape,
+    yawS: 0, pitchS: 0, plate
+  });
+}
+
+new GLTFLoader().load(
+  'https://cdn.jsdelivr.net/gh/mrdoob/three.js@r170/examples/models/gltf/Xbot.glb',
+  gltf => heroes.forEach(h => makeRiggedHero(gltf, h.userData.o, h)),
+  undefined,
+  err => console.warn('Rigged heroes unavailable, keeping simple figures', err)
+);
+
 // ---------- Post ----------
 const composer = new EffectComposer(renderer);
 composer.addPass(new RenderPass(scene, camera));
-const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.7, 0.5, 0.42);
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.5, 0.45, 0.62);
 composer.addPass(bloom);
 composer.addPass(new OutputPass());
 
@@ -611,23 +767,32 @@ function loop() {
   heroes.forEach((h, i) => {
     const u = h.userData, ph = u.phase;
     u.flare = (u.flare || 0) * Math.pow(0.15, dt);
-    const breathe = Math.sin(t * 1.6 + ph) * 0.012;
-    u.rig.scale.y = (u.o.scale || 1) * (1 + breathe);
     if (u.o.hover) h.position.y = u.baseY + Math.sin(t * 1.3 + ph) * 0.12;
-    // head tracks the cursor light
     const lp = h.worldToLocal(cursorLight.position.clone());
     const yaw = THREE.MathUtils.clamp(Math.atan2(lp.x, lp.z), -0.9, 0.9);
     const pitch = THREE.MathUtils.clamp(-Math.atan2(lp.y - 1.8, Math.hypot(lp.x, lp.z)) * 0.6, -0.4, 0.4);
-    u.head.rotation.y += (yaw - u.head.rotation.y) * (1 - Math.pow(0.02, dt));
-    u.head.rotation.x += (pitch - u.head.rotation.x) * (1 - Math.pow(0.02, dt));
-    // body subtly turns
+    const follow = 1 - Math.pow(0.02, dt);
     h.rotation.y = u.baseRot + mouseSmooth.x * 0.12;
-    // arms sway + react to energy
-    u.arms.forEach(a => {
-      const b = a.userData.base;
-      a.rotation.x = b.x + Math.sin(t * 1.2 + ph + a.userData.side) * 0.04 - (energy + u.flare) * 0.25;
-      a.rotation.z = b.z + a.userData.side * -(energy + u.flare) * 0.18;
-    });
+    if (u.kind === 'rigged') {
+      // skeletal idle, then layer the cursor look on top of the animated pose
+      u.mixer.update(dt * speed * (1 + energy * 0.6));
+      u.yawS += (yaw - u.yawS) * follow;
+      u.pitchS += (pitch - u.pitchS) * follow;
+      if (u.neckBone) { u.neckBone.rotation.y += u.yawS * 0.4; u.neckBone.rotation.x += u.pitchS * 0.4; }
+      if (u.headBone) { u.headBone.rotation.y += u.yawS * 0.6; u.headBone.rotation.x += u.pitchS * 0.6; }
+      u.plate.emissive.setHex(u.o.color);
+      u.plate.emissiveIntensity = (energy + u.flare) * 0.08;
+    } else {
+      const breathe = Math.sin(t * 1.6 + ph) * 0.012;
+      u.rig.scale.y = (u.o.scale || 1) * (1 + breathe);
+      u.head.rotation.y += (yaw - u.head.rotation.y) * follow;
+      u.head.rotation.x += (pitch - u.head.rotation.x) * follow;
+      u.arms.forEach(a => {
+        const b = a.userData.base;
+        a.rotation.x = b.x + Math.sin(t * 1.2 + ph + a.userData.side) * 0.04 - (energy + u.flare) * 0.25;
+        a.rotation.z = b.z + a.userData.side * -(energy + u.flare) * 0.18;
+      });
+    }
     // glow pulse
     u.accent.emissiveIntensity = 2.0 + Math.sin(t * 3 + ph) * 0.5 + (energy + u.flare * 2) * 3;
     u.emblem.rotation.z = u.o.emblem === 'ring' ? t * 0.8 : 0;
